@@ -381,63 +381,144 @@ class Guardian(tk.Tk):
         if not entry:
             messagebox.showinfo("Trace to Root", "Select a process first.")
             return
-        lines = [f"Guardian ID: {entry['id']}",
-                 f"Process: {entry['name']} (PID {entry['pid']})",
-                 f"Executable: {entry['exe'] or 'Unavailable'}",
-                 "", "CURRENT PROCESS PARENT CHAIN:"]
+        dialog = tk.Toplevel(self)
+        dialog.title(f"Trace to Root — {entry['name']}")
+        dialog.geometry("1080x590")
+        dialog.configure(bg="#11151f")
+        self._set_mini_icon(dialog)
+        ttk.Label(dialog, text=f"{entry['id']}  |  {entry['name']}  |  PID {entry['pid']}",
+                  font=("Segoe UI", 12, "bold"), padding=12).pack(anchor="w")
+        cols = ("pid", "name", "started", "publisher", "signature", "path")
+        pane = ttk.Frame(dialog, padding=(12, 4))
+        pane.pack(fill="both", expand=True)
+        tree = ttk.Treeview(pane, columns=cols, show="tree headings")
+        tree.heading("#0", text="Parent chain (expandable)")
+        tree.column("#0", width=160, stretch=False)
+        widths = {"pid": 75, "name": 150, "started": 150,
+                  "publisher": 165, "signature": 115, "path": 390}
+        for col in cols:
+            tree.heading(col, text=col.upper())
+            tree.column(col, width=widths[col], minwidth=60)
+        scroll = ttk.Scrollbar(pane, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        info = tk.Text(dialog, height=9, bg="#1c2535", fg="#e4ecf7",
+                       insertbackground="#e4ecf7", relief="flat", wrap="word")
+        info.pack(fill="x", padx=12, pady=(6, 12))
+        lines = [
+            "Metadata notes: Started = process creation time; Created/Modified = file timestamps, NOT install dates.",
+            "Publisher metadata and signature may be unavailable to this user account.",
+            "A current parent chain or matching scheduled task does not prove the historic launch origin.",
+            "",
+        ]
+        chain = []
         try:
-            proc = psutil.Process(entry["pid"])
-            if abs(proc.create_time() - entry["created"]) > 1:
-                lines.append("PID was reused; original process no longer exists.")
+            process = psutil.Process(entry["pid"])
+            if abs(process.create_time() - entry["created"]) > 1:
+                lines.append("PID has been reused; original process no longer exists.")
             else:
                 visited = set()
                 for _ in range(32):
-                    if proc.pid in visited:
+                    if process.pid in visited:
+                        lines.append("Parent loop detected.")
                         break
-                    visited.add(proc.pid)
+                    visited.add(process.pid)
+                    chain.append(process)
                     try:
-                        lines.append(f"PID {proc.pid}: {proc.name()} | {proc.exe() or 'N/A'}")
-                        parent = proc.parent()
+                        parent = process.parent()
                     except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                        lines.append("Further parent details unavailable.")
                         break
                     if parent is None:
                         break
-                    proc = parent
+                    process = parent
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as exc:
-            lines.append(f"Trace unavailable: {exc}")
-        lines += ["", "SCHEDULED TASK MATCHES (not proof of original launch):"]
-        if os.name == "nt" and entry["exe"]:
-            # Read-only PowerShell task inventory; exact executable-path match.
-            target = entry["exe"].replace("'", "''")
-            script = ("Get-ScheduledTask | ForEach-Object { $t=$_; "
-                      "foreach($a in $t.Actions) { "
-                      f"if ($a.Execute -and $a.Execute -ieq '{target}') {{ "
-                      "[PSCustomObject]@{Name=$t.TaskName;Path=$t.TaskPath} } } } "
-                      "| ConvertTo-Json -Compress")
+            lines.append(f"Process unavailable: {exc}")
+
+        parent_node = ""
+        for proc in reversed(chain):
             try:
-                result = subprocess.run(
-                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                    capture_output=True, text=True, timeout=15,
-                    creationflags=0x08000000)
-                if result.returncode == 0 and result.stdout.strip():
-                    matches = json.loads(result.stdout)
-                    for task in (matches if isinstance(matches, list) else [matches]):
-                        lines.append(f"{task['Path']}{task['Name']}")
-                else:
-                    lines.append("No matching task found / access unavailable.")
-            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-                lines.append(f"Task lookup unavailable: {exc}")
-        else:
-            lines.append("Not available for this platform or executable.")
-        lines += ["", "A current parent and a matching task are clues, not proof of the original launch."]
-        window = tk.Toplevel(self)
-        window.title("Trace to Root — " + entry["name"])
-        window.geometry("850x480")
-        output = tk.Text(window, wrap="word")
-        output.pack(fill="both", expand=True)
-        output.insert("end", "\n".join(lines))
-        output.configure(state="disabled")
+                path = proc.exe()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                path = ""
+            try:
+                name = proc.name()
+                created = proc.create_time()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                name, created = "Unavailable", 0
+            started = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created >= psutil.boot_time() - 60 else "N/A"
+            # File version metadata is a best-effort publisher hint, not a trust verdict.
+            publisher = "N/A"
+            if path and os.name == "nt":
+                try:
+                    import ctypes
+                    # Publisher is populated only if a later dedicated metadata
+                    # collector is present; never guess it from the filename.
+                except ImportError:
+                    pass
+            node = tree.insert(parent_node, "end", text="Process", open=True,
+                               values=(proc.pid, name, started, publisher, "Not checked", path or "N/A"))
+            parent_node = node
+        if chain:
+            selected_path = entry["exe"]
+            if selected_path:
+                try:
+                    stat = os.stat(selected_path)
+                    lines.append(f"Selected executable: {selected_path}")
+                    lines.append("File created: " + datetime.fromtimestamp(stat.st_ctime).isoformat(sep=" ", timespec="seconds"))
+                    lines.append("File modified: " + datetime.fromtimestamp(stat.st_mtime).isoformat(sep=" ", timespec="seconds"))
+                except OSError as exc:
+                    lines.append(f"File timestamps unavailable: {exc}")
+                if os.name == "nt":
+                    # Read only: retrieve Authenticode and version publisher
+                    # metadata for selected executable, not every parent node.
+                    quoted = selected_path.replace("'", "''")
+                    script = (
+                        f"$f='{quoted}'; $s=Get-AuthenticodeSignature -LiteralPath $f; "
+                        "$v=(Get-Item -LiteralPath $f).VersionInfo; "
+                        "[PSCustomObject]@{Signature=$s.Status.ToString();"
+                        "Signer=if($s.SignerCertificate){$s.SignerCertificate.Subject}else{'N/A'};"
+                        "Publisher=$v.CompanyName} | ConvertTo-Json -Compress"
+                    )
+                    try:
+                        result = subprocess.run(
+                            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=12, creationflags=0x08000000)
+                        if result.returncode == 0 and result.stdout.strip():
+                            data = json.loads(result.stdout)
+                            lines.append("Signature: " + str(data.get("Signature", "Unavailable")))
+                            lines.append("Signer: " + str(data.get("Signer", "Unavailable")))
+                            lines.append("Publisher (file metadata): " + str(data.get("Publisher") or "Unavailable"))
+                            if parent_node:
+                                values = list(tree.item(parent_node, "values"))
+                                values[3] = data.get("Publisher") or "N/A"
+                                values[4] = data.get("Signature") or "N/A"
+                                tree.item(parent_node, values=values)
+                    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                        lines.append(f"Signature lookup unavailable: {exc}")
+                # Search scheduled tasks only if running on Windows.
+                if os.name == "nt":
+                    quoted = selected_path.replace("'", "''")
+                    ps_script = ("Get-ScheduledTask | ForEach-Object { $t=$_; foreach($a in $t.Actions) { "
+                                 f"if($a.Execute -and $a.Execute -ieq '{quoted}') {{ "
+                                 "[PSCustomObject]@{Name=$t.TaskName;Path=$t.TaskPath;Arguments=$a.Arguments} } } } "
+                                 "| ConvertTo-Json -Compress")
+                    try:
+                        result = subprocess.run(
+                            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                            capture_output=True, text=True, timeout=12, creationflags=0x08000000)
+                        if result.returncode == 0 and result.stdout.strip():
+                            data = json.loads(result.stdout)
+                            for task in (data if isinstance(data, list) else [data]):
+                                lines.append("Matching task: " + str(task.get("Path", "")) +
+                                             str(task.get("Name", "")) +
+                                             " " + str(task.get("Arguments", "") or ""))
+                        else:
+                            lines.append("Matching tasks: none found or unavailable.")
+                    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                        lines.append(f"Scheduled task lookup unavailable: {exc}")
+        info.insert("end", "\n".join(lines))
+        info.configure(state="disabled")
 
     def save_global_notification(self) -> None:
         self.store.set_setting("global_notify", "1" if self.global_notify.get() else "0")
