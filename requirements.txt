@@ -1,0 +1,2 @@
+psutil>=5.9,<8
+# Optional for OS desktop toasts: plyer>=2.1
