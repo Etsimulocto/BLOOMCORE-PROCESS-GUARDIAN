@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import subprocess
+import re
 import sqlite3
 import time
 import tkinter as tk
@@ -88,7 +90,7 @@ class Store:
 
     def program(self, entry: dict) -> dict:
         identity = stable_identity(entry["name"], entry["exe"])
-        row = self.db.execute("SELECT id,status,notify,category FROM programs WHERE identity=?",
+        row = self.db.execute("SELECT id,status,notify,category,first_seen FROM programs WHERE identity=?",
                               (identity,)).fetchone()
         if row is None:
             next_id = self.db.execute(
@@ -98,7 +100,7 @@ class Store:
             while self.db.execute("SELECT 1 FROM programs WHERE id=?",
                                   (f"{DEVICE_PREFIX}-{next_id:05d}",)).fetchone():
                 next_id += 1
-            row = (f"{DEVICE_PREFIX}-{next_id:05d}", "Unknown", 1, "Application")
+            row = (f"{DEVICE_PREFIX}-{next_id:05d}", "Unknown", 1, "Application", utc_now())
             self.db.execute("""INSERT INTO programs
                 (identity,id,name,path,status,notify,first_seen,last_seen)
                 VALUES (?,?,?,?,?,?,?,?)""",
@@ -109,7 +111,7 @@ class Store:
                             (utc_now(), identity))
         self.db.commit()
         return {"identity": identity, "id": row[0], "status": row[1],
-                "notify": bool(row[2]), "category": row[3]}
+                "notify": bool(row[2]), "category": row[3], "first_seen": row[4]}
 
     def change_program(self, identity: str, field: str, value: str | int) -> None:
         if field not in ("status", "notify", "category"):
@@ -160,6 +162,10 @@ class Guardian(tk.Tk):
         self.minsize(860, 480)
         self.store = Store()
         self.current: dict[str, dict] = {}
+        self.sort_column = self.store.get_setting("sort_column", "name")
+        self.sort_desc = self.store.get_setting("sort_desc", "0") == "1"
+        self.install_dates = load_windows_install_dates()
+
         self.previous_instances: set[tuple[int, float]] = set()
         self.process_starts: list[float] = []
         self.last_alert: dict[str, float] = {}
@@ -192,6 +198,7 @@ class Guardian(tk.Tk):
         ttk.Label(self, textvariable=self.stats, padding=(12, 5)).pack(fill="x")
         ttk.Label(self, textvariable=self.notice, padding=(12, 4)).pack(fill="x")
         columns = ("id", "name", "pid", "status", "category", "notify", "cpu", "ram",
+                   "installed", "first_seen", "started",
                    "runtime", "parent", "path")
         frame = ttk.Frame(self, padding=(10, 4))
         frame.pack(expand=True, fill="both")
@@ -199,9 +206,10 @@ class Guardian(tk.Tk):
                                   selectmode="browse")
         widths = {"id": 100, "name": 170, "pid": 70, "status": 90,
                   "category": 125, "notify": 70, "cpu": 70, "ram": 90, "runtime": 100,
+                  "installed": 110, "first_seen": 110, "started": 145,
                   "parent": 80, "path": 320}
         for name in columns:
-            self.table.heading(name, text=name.upper())
+            self.table.heading(name, text=name.upper(), command=lambda col=name: self.sort_by(col))
             self.table.column(name, width=widths[name], minwidth=45, anchor="w")
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=scrollbar.set)
@@ -217,6 +225,7 @@ class Guardian(tk.Tk):
         ttk.Button(buttons, text="Mark Application",
                    command=self.mark_application).pack(side="left", padx=3)
         ttk.Button(buttons, text="Toggle selected notifications", command=self.toggle_notify).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Trace to Root", command=self.trace_to_root).pack(side="right", padx=3)
         ttk.Button(buttons, text="View events", command=self.view_events).pack(side="right", padx=3)
         ttk.Label(self, text="Select a row to change its local classification. No process is ever terminated.",
                   padding=(12, 4)).pack(fill="x")
@@ -308,7 +317,8 @@ class Guardian(tk.Tk):
                 recently_started += 1
             record = self.store.program(info)
             rowid = str(info["pid"]) + ":" + str(info["created"])
-            entry = {**info, **record, "rowid": rowid}
+            entry = {**info, **record, "rowid": rowid,
+                     "installed": get_install_date(info["exe"], self.install_dates) or "N/A"}
             new_current[rowid] = entry
         if self.previous_instances:
             self.process_starts.extend([now] * recently_started)
@@ -342,7 +352,8 @@ class Guardian(tk.Tk):
         selected_id = selection[0] if selection else None
         self.table.delete(*self.table.get_children())
         for entry in sorted(self.current.values(),
-                            key=lambda x: (x["name"].casefold(), x["id"], x["pid"])):
+                            key=lambda x: (self.sort_value(x), x["id"], x["pid"]),
+                            reverse=self.sort_desc):
             if self.hide_services.get() and entry["category"] in ("Windows Service", "Pi Service"):
                 continue
             # Kernel pseudo-processes can report epoch timestamps, not actual starts.
@@ -355,6 +366,8 @@ class Guardian(tk.Tk):
             values = (entry["id"], entry["name"], entry["pid"], entry["status"],
                       entry["category"], "ON" if entry["notify"] else "OFF",
                       f"{entry['cpu']:.1f}%", f"{entry['memory']/1048576:.1f} MB",
+                      entry["installed"], entry["first_seen"][:10],
+                      datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M") if created >= boot - 60 else "N/A",
                       runtime_text,
                       entry["ppid"], entry["exe"] or "N/A")
             self.table.insert("", "end", iid=entry["rowid"], values=values)
