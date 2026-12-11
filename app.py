@@ -134,6 +134,52 @@ class Store:
         }, indent=2), encoding="utf-8")
 
 
+
+def load_windows_install_dates() -> list[tuple[str, str]]:
+    # InstallDate is optional; may describe an update rather than original install.
+    if os.name != "nt":
+        return []
+    import winreg
+    records = []
+    keys = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for root, location in keys:
+        try:
+            with winreg.OpenKey(root, location) as parent:
+                for i in range(winreg.QueryInfoKey(parent)[0]):
+                    try:
+                        with winreg.OpenKey(parent, winreg.EnumKey(parent, i)) as item:
+                            def value(name):
+                                try:
+                                    return str(winreg.QueryValueEx(item, name)[0])
+                                except OSError:
+                                    return ""
+                            date = value("InstallDate")
+                            folder = value("InstallLocation").strip(' "')
+                            if re.fullmatch(r"\d{8}", date) and len(folder) > 3:
+                                normalized = os.path.normcase(os.path.normpath(folder))
+                                records.append((normalized.rstrip("\\/") + os.sep,
+                                                f"{date[:4]}-{date[4:6]}-{date[6:]}"))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return sorted(records, key=lambda p: len(p[0]), reverse=True)
+
+
+def get_install_date(exe: str, records: list[tuple[str, str]]) -> str | None:
+    if not exe:
+        return None
+    path = os.path.normcase(os.path.normpath(exe))
+    for folder, date in records:
+        if path.startswith(folder):
+            return date
+    return None
+
+
 def system_metrics() -> dict:
     virtual = psutil.virtual_memory()
     disk = psutil.disk_usage(str(Path.home().anchor or "/"))
@@ -229,6 +275,94 @@ class Guardian(tk.Tk):
         ttk.Button(buttons, text="View events", command=self.view_events).pack(side="right", padx=3)
         ttk.Label(self, text="Select a row to change its local classification. No process is ever terminated.",
                   padding=(12, 4)).pack(fill="x")
+
+    def sort_by(self, column: str) -> None:
+        if self.sort_column == column:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_column, self.sort_desc = column, False
+        self.store.set_setting("sort_column", self.sort_column)
+        self.store.set_setting("sort_desc", "1" if self.sort_desc else "0")
+        self.redraw_table()
+
+    def sort_value(self, entry: dict):
+        col = self.sort_column
+        numeric = {"pid": "pid", "parent": "ppid", "cpu": "cpu",
+                   "ram": "memory", "started": "created"}
+        if col in numeric:
+            return entry[numeric[col]]
+        if col == "runtime":
+            return max(0, time.time() - entry["created"])
+        if col == "notify":
+            return int(entry["notify"])
+        if col == "first_seen":
+            return entry["first_seen"]
+        if col == "installed":
+            return entry["installed"] if entry["installed"] != "N/A" else ""
+        return str(entry.get(col, entry["name"])).casefold()
+
+    def trace_to_root(self) -> None:
+        entry = self.selected()
+        if not entry:
+            messagebox.showinfo("Trace to Root", "Select a process first.")
+            return
+        lines = [f"Guardian ID: {entry['id']}",
+                 f"Process: {entry['name']} (PID {entry['pid']})",
+                 f"Executable: {entry['exe'] or 'Unavailable'}",
+                 "", "CURRENT PROCESS PARENT CHAIN:"]
+        try:
+            proc = psutil.Process(entry["pid"])
+            if abs(proc.create_time() - entry["created"]) > 1:
+                lines.append("PID was reused; original process no longer exists.")
+            else:
+                visited = set()
+                for _ in range(32):
+                    if proc.pid in visited:
+                        break
+                    visited.add(proc.pid)
+                    try:
+                        lines.append(f"PID {proc.pid}: {proc.name()} | {proc.exe() or 'N/A'}")
+                        parent = proc.parent()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                        lines.append("Further parent details unavailable.")
+                        break
+                    if parent is None:
+                        break
+                    proc = parent
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as exc:
+            lines.append(f"Trace unavailable: {exc}")
+        lines += ["", "SCHEDULED TASK MATCHES (not proof of original launch):"]
+        if os.name == "nt" and entry["exe"]:
+            # Read-only PowerShell task inventory; exact executable-path match.
+            target = entry["exe"].replace("'", "''")
+            script = ("Get-ScheduledTask | ForEach-Object { $t=$_; "
+                      "foreach($a in $t.Actions) { "
+                      f"if ($a.Execute -and $a.Execute -ieq '{target}') {{ "
+                      "[PSCustomObject]@{Name=$t.TaskName;Path=$t.TaskPath} } } } "
+                      "| ConvertTo-Json -Compress")
+            try:
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                    capture_output=True, text=True, timeout=15,
+                    creationflags=0x08000000)
+                if result.returncode == 0 and result.stdout.strip():
+                    matches = json.loads(result.stdout)
+                    for task in (matches if isinstance(matches, list) else [matches]):
+                        lines.append(f"{task['Path']}{task['Name']}")
+                else:
+                    lines.append("No matching task found / access unavailable.")
+            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                lines.append(f"Task lookup unavailable: {exc}")
+        else:
+            lines.append("Not available for this platform or executable.")
+        lines += ["", "A current parent and a matching task are clues, not proof of the original launch."]
+        window = tk.Toplevel(self)
+        window.title("Trace to Root — " + entry["name"])
+        window.geometry("850x480")
+        output = tk.Text(window, wrap="word")
+        output.pack(fill="both", expand=True)
+        output.insert("end", "\n".join(lines))
+        output.configure(state="disabled")
 
     def save_global_notification(self) -> None:
         self.store.set_setting("global_notify", "1" if self.global_notify.get() else "0")
