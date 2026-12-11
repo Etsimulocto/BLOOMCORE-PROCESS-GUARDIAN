@@ -345,11 +345,17 @@ class Guardian(tk.Tk):
                             key=lambda x: (x["name"].casefold(), x["id"], x["pid"])):
             if self.hide_services.get() and entry["category"] in ("Windows Service", "Pi Service"):
                 continue
-            elapsed = max(0, time.time() - entry["created"])
+            # Kernel pseudo-processes can report epoch timestamps, not actual starts.
+            boot = psutil.boot_time()
+            created = entry["created"]
+            elapsed = max(0, time.time() - created) if created and created >= boot - 60 else None
+            runtime_text = (f"{int(elapsed//3600)}h {int(elapsed%3600//60)}m"
+                            if elapsed is not None and elapsed <= time.time() - boot + 60
+                            else "N/A (system)")
             values = (entry["id"], entry["name"], entry["pid"], entry["status"],
                       entry["category"], "ON" if entry["notify"] else "OFF",
                       f"{entry['cpu']:.1f}%", f"{entry['memory']/1048576:.1f} MB",
-                      f"{int(elapsed//3600)}h {int(elapsed%3600//60)}m",
+                      runtime_text,
                       entry["ppid"], entry["exe"] or "N/A")
             self.table.insert("", "end", iid=entry["rowid"], values=values)
         if selected_id in self.current and self.table.exists(selected_id):
