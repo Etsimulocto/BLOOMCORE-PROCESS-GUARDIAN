@@ -1,0 +1,337 @@
+# =============================================================================
+# BLOOMCORE PROCESS GUARDIAN
+# File: app.py
+# Version: 0.1.0
+# Platforms: Windows / Linux (including Raspberry Pi OS)
+# Purpose: Local-only READ-ONLY process and performance dashboard.
+# Rule: Never terminate processes or alter operating-system configuration.
+# =============================================================================
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import sqlite3
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+from datetime import datetime, timezone
+
+import psutil
+
+APP_DIR = Path.home() / ".bloomcore-process-guardian"
+APP_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = APP_DIR / "guardian.db"
+DEVICE_PREFIX = "WIN" if os.name == "nt" else "PI"
+SAMPLE_MS = 2000
+CPU_ALERT_PERCENT = 90.0
+CPU_ALERT_SECONDS = 12
+BURST_THRESHOLD = 12
+BURST_WINDOW_SECONDS = 4
+ALERT_COOLDOWN_SECONDS = 120
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def stable_identity(name: str, exe: str) -> str:
+    # Initial stable ID key. A path change will create a new identity for review.
+    return hashlib.sha256((exe or "unknown:" + name).casefold().encode("utf-8")).hexdigest()
+
+
+def safe_process_info(proc: psutil.Process) -> dict | None:
+    try:
+        with proc.oneshot():
+            name = proc.name()
+            exe = proc.exe()
+            created = proc.create_time()
+            memory = proc.memory_info().rss
+            cpu = proc.cpu_percent(None)
+            parent = proc.ppid()
+        return {"pid": proc.pid, "name": name, "exe": exe,
+                "created": created, "memory": memory, "cpu": cpu, "ppid": parent}
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None
+
+
+class Store:
+    def __init__(self) -> None:
+        self.db = sqlite3.connect(DB_PATH)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS programs (
+          identity TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+          path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Unknown',
+          notify INTEGER NOT NULL DEFAULT 1, first_seen TEXT NOT NULL,
+          last_seen TEXT NOT NULL)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+          severity TEXT NOT NULL, label TEXT NOT NULL, details TEXT NOT NULL)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS settings (
+          key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
+        self.db.commit()
+
+    def get_setting(self, key: str, default: str) -> str:
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
+        self.db.commit()
+
+    def program(self, entry: dict) -> dict:
+        identity = stable_identity(entry["name"], entry["exe"])
+        row = self.db.execute("SELECT id,status,notify FROM programs WHERE identity=?",
+                              (identity,)).fetchone()
+        if row is None:
+            next_id = self.db.execute(
+                "SELECT COUNT(*) FROM programs WHERE id LIKE ?", (DEVICE_PREFIX + "-%",)
+            ).fetchone()[0] + 1
+            # Avoid reusing an ID even if an existing row was deleted.
+            while self.db.execute("SELECT 1 FROM programs WHERE id=?",
+                                  (f"{DEVICE_PREFIX}-{next_id:05d}",)).fetchone():
+                next_id += 1
+            row = (f"{DEVICE_PREFIX}-{next_id:05d}", "Unknown", 1)
+            self.db.execute("""INSERT INTO programs
+                (identity,id,name,path,status,notify,first_seen,last_seen)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (identity, row[0], entry["name"], entry["exe"], row[1],
+                 row[2], utc_now(), utc_now()))
+        else:
+            self.db.execute("UPDATE programs SET last_seen=? WHERE identity=?",
+                            (utc_now(), identity))
+        self.db.commit()
+        return {"identity": identity, "id": row[0], "status": row[1],
+                "notify": bool(row[2])}
+
+    def change_program(self, identity: str, field: str, value: str | int) -> None:
+        if field not in ("status", "notify"):
+            raise ValueError("Unsupported setting")
+        self.db.execute(f"UPDATE programs SET {field}=? WHERE identity=?", (value, identity))
+        self.db.commit()
+
+    def add_event(self, severity: str, label: str, details: dict) -> None:
+        payload = json.dumps(details, ensure_ascii=False)
+        self.db.execute("INSERT INTO events (at,severity,label,details) VALUES (?,?,?,?)",
+                        (utc_now(), severity, label, payload))
+        self.db.commit()
+        # Local JSON snapshot for portability and independent review.
+        folder = APP_DIR / "snapshots"
+        folder.mkdir(exist_ok=True)
+        filename = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        (folder / f"{filename}.json").write_text(json.dumps({
+            "timestamp": utc_now(), "severity": severity,
+            "label": label, "details": details
+        }, indent=2), encoding="utf-8")
+
+
+def system_metrics() -> dict:
+    virtual = psutil.virtual_memory()
+    disk = psutil.disk_usage(str(Path.home().anchor or "/"))
+    temp = None
+    if hasattr(psutil, "sensors_temperatures"):
+        try:
+            readings = psutil.sensors_temperatures()
+            for sensor in ("cpu_thermal", "soc_thermal", "coretemp"):
+                if readings.get(sensor):
+                    temp = readings[sensor][0].current
+                    break
+        except (OSError, AttributeError):
+            pass
+    return {"cpu": psutil.cpu_percent(None), "ram_percent": virtual.percent,
+            "ram_used_gb": round(virtual.used / (1024**3), 2),
+            "disk_percent": disk.percent,
+            "temp_c": temp,
+            "uptime_sec": time.time() - psutil.boot_time()}
+
+
+class Guardian(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("BloomCore Process Guardian 0.1 — READ ONLY")
+        self.geometry("1120x690")
+        self.minsize(860, 480)
+        self.store = Store()
+        self.current: dict[str, dict] = {}
+        self.previous_instances: set[tuple[int, float]] = set()
+        self.process_starts: list[float] = []
+        self.last_alert: dict[str, float] = {}
+        self.cpu_high_since: float | None = None
+        self.global_notify = tk.BooleanVar(
+            value=self.store.get_setting("global_notify", "1") == "1")
+        self.stats = tk.StringVar(value="Starting collectors…")
+        self.notice = tk.StringVar(value="Read-only. No processes will be changed.")
+        self._build_ui()
+        # Prime psutil counters so subsequent CPU percentages reflect an interval.
+        psutil.cpu_percent(None)
+        for process in psutil.process_iter():
+            try:
+                process.cpu_percent(None)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        self.after(SAMPLE_MS, self.sample)
+
+    def _build_ui(self) -> None:
+        top = ttk.Frame(self, padding=10)
+        top.pack(fill="x")
+        ttk.Label(top, text="BLOOMCORE  /  PROCESS GUARDIAN",
+                  font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Checkbutton(top, text="Notifications ON", variable=self.global_notify,
+                        command=self.save_global_notification).pack(side="right")
+        ttk.Label(self, textvariable=self.stats, padding=(12, 5)).pack(fill="x")
+        ttk.Label(self, textvariable=self.notice, padding=(12, 4)).pack(fill="x")
+        columns = ("id", "name", "pid", "status", "notify", "cpu", "ram",
+                   "runtime", "parent", "path")
+        frame = ttk.Frame(self, padding=(10, 4))
+        frame.pack(expand=True, fill="both")
+        self.table = ttk.Treeview(frame, columns=columns, show="headings",
+                                  selectmode="browse")
+        widths = {"id": 100, "name": 170, "pid": 70, "status": 90,
+                  "notify": 70, "cpu": 70, "ram": 90, "runtime": 100,
+                  "parent": 80, "path": 320}
+        for name in columns:
+            self.table.heading(name, text=name.upper())
+            self.table.column(name, width=widths[name], minwidth=45, anchor="w")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        buttons = ttk.Frame(self, padding=10)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Mark Safe", command=lambda: self.set_status("Safe")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Review", command=lambda: self.set_status("Review")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Unknown", command=lambda: self.set_status("Unknown")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Toggle selected notifications", command=self.toggle_notify).pack(side="left", padx=3)
+        ttk.Button(buttons, text="View events", command=self.view_events).pack(side="right", padx=3)
+        ttk.Label(self, text="Select a row to change its local classification. No process is ever terminated.",
+                  padding=(12, 4)).pack(fill="x")
+
+    def save_global_notification(self) -> None:
+        self.store.set_setting("global_notify", "1" if self.global_notify.get() else "0")
+
+    def selected(self) -> dict | None:
+        choice = self.table.selection()
+        return self.current.get(choice[0]) if choice else None
+
+    def set_status(self, status: str) -> None:
+        entry = self.selected()
+        if entry:
+            self.store.change_program(entry["identity"], "status", status)
+            entry["status"] = status
+            self.table.set(entry["rowid"], "status", status)
+
+    def toggle_notify(self) -> None:
+        entry = self.selected()
+        if entry:
+            enabled = not entry["notify"]
+            self.store.change_program(entry["identity"], "notify", int(enabled))
+            entry["notify"] = enabled
+            self.table.set(entry["rowid"], "notify", "ON" if enabled else "OFF")
+
+    def alert(self, key: str, message: str, details: dict, severity="Warning") -> None:
+        now = time.monotonic()
+        if now - self.last_alert.get(key, -1e9) < ALERT_COOLDOWN_SECONDS:
+            return
+        self.last_alert[key] = now
+        self.store.add_event(severity, message, details)
+        self.notice.set(f"{severity}: {message} — snapshot saved")
+        if self.global_notify.get():
+            try:
+                from plyer import notification
+                notification.notify(title="BloomCore Guardian", message=message,
+                                    app_name="BloomCore Guardian", timeout=6)
+            except (ImportError, OSError, Exception):
+                # Never break monitoring because a desktop toast is unavailable.
+                pass
+
+    def sample(self) -> None:
+        try:
+            self._sample()
+        except Exception as exc:
+            self.notice.set(f"Collector error: {type(exc).__name__}: {exc}")
+        finally:
+            self.after(SAMPLE_MS, self.sample)
+
+    def _sample(self) -> None:
+        measurements = system_metrics()
+        temp = measurements["temp_c"]
+        temp_text = f"{temp:.1f}°C" if temp is not None else "N/A"
+        self.stats.set(
+            f"CPU {measurements['cpu']:.1f}%    RAM {measurements['ram_used_gb']:.2f} GB "
+            f"({measurements['ram_percent']:.1f}%)    Disk {measurements['disk_percent']:.1f}%"
+            f"    Temp {temp_text}    Uptime {int(measurements['uptime_sec']//3600)}h"
+        )
+        now = time.monotonic()
+        new_current: dict[str, dict] = {}
+        live_instances = set()
+        recently_started = 0
+        for proc in psutil.process_iter():
+            info = safe_process_info(proc)
+            if not info:
+                continue
+            unique = (info["pid"], info["created"])
+            live_instances.add(unique)
+            if self.previous_instances and unique not in self.previous_instances:
+                recently_started += 1
+            record = self.store.program(info)
+            rowid = str(info["pid"]) + ":" + str(info["created"])
+            entry = {**info, **record, "rowid": rowid}
+            new_current[rowid] = entry
+        if self.previous_instances:
+            self.process_starts.extend([now] * recently_started)
+        self.previous_instances = live_instances
+        self.process_starts = [t for t in self.process_starts if now - t <= BURST_WINDOW_SECONDS]
+        if len(self.process_starts) >= BURST_THRESHOLD:
+            self.alert("launch-burst", "Rapid process launch burst",
+                       {"count": len(self.process_starts),
+                        "window_sec": BURST_WINDOW_SECONDS, "metrics": measurements})
+            self.process_starts.clear()
+        if measurements["cpu"] >= CPU_ALERT_PERCENT:
+            if self.cpu_high_since is None:
+                self.cpu_high_since = now
+            elif now - self.cpu_high_since >= CPU_ALERT_SECONDS:
+                top = sorted(new_current.values(), key=lambda x: x["cpu"], reverse=True)[:10]
+                self.alert("cpu-high", "Sustained high CPU usage",
+                           {"metrics": measurements,
+                            "top_processes": [
+                                {"name": p["name"], "pid": p["pid"],
+                                 "cpu": p["cpu"], "guardian_id": p["id"]}
+                                for p in top]})
+        else:
+            self.cpu_high_since = None
+
+        selection = self.table.selection()
+        selected_id = selection[0] if selection else None
+        # Rebuild in alphabetical order, retaining selection, not sorting by resource usage.
+        self.table.delete(*self.table.get_children())
+        for entry in sorted(new_current.values(), key=lambda x: (x["name"].casefold(), x["id"], x["pid"])):
+            elapsed = max(0, time.time() - entry["created"])
+            values = (entry["id"], entry["name"], entry["pid"], entry["status"],
+                      "ON" if entry["notify"] else "OFF",
+                      f"{entry['cpu']:.1f}%", f"{entry['memory']/1048576:.1f} MB",
+                      f"{int(elapsed//3600)}h {int(elapsed%3600//60)}m",
+                      entry["ppid"], entry["exe"] or "N/A")
+            self.table.insert("", "end", iid=entry["rowid"], values=values)
+        self.current = new_current
+        if selected_id in new_current:
+            self.table.selection_set(selected_id)
+
+    def view_events(self) -> None:
+        window = tk.Toplevel(self)
+        window.title("Guardian event history (local)")
+        window.geometry("850x430")
+        output = tk.Text(window, wrap="word")
+        output.pack(fill="both", expand=True)
+        rows = self.store.db.execute(
+            "SELECT at,severity,label,details FROM events ORDER BY event_id DESC LIMIT 100"
+        ).fetchall()
+        for at, severity, label, details in rows:
+            output.insert("end", f"{at}  [{severity}] {label}\n{details}\n\n")
+        output.configure(state="disabled")
+
+
+if __name__ == "__main__":
+    Guardian().mainloop()
