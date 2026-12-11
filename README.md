@@ -2,7 +2,32 @@
 
 Local-first, **read-only** process inventory and anomaly recorder for Windows and Raspberry Pi OS/Linux.
 
-**Version:** 0.1.0 prototype. **Motto:** Observe → Record → Explain → Notify.
+**Version:** 0.2.0 prototype. **Motto:** Observe → Record → Explain → Notify.
+
+
+## Windows desktop app (dark mode + mini button)
+
+On Windows, use PowerShell 5.1 in the repository folder:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
+```
+
+The script creates an original Guardian icon, builds a console-free desktop application in
+`dist\BloomCoreGuardian\BloomCoreGuardian.exe`, and creates a desktop shortcut.
+**Keep the whole dist/BloomCoreGuardian folder together.** Python, pip and PyInstaller
+are only needed to build it, not to launch the packaged application.
+
+To **opt in** to running at Windows sign-in, add `-EnableStartup` to the command.
+Without that flag, no startup shortcut is created. No Microsoft Store publication
+is required.
+
+New UI features: dark theme, floating **Mini** restore button, read-only
+**Trace to Root** process tree with file timestamp and signature details,
+and ascending/descending sorting by clicking column headings.
+
+*File creation/modification times are NOT necessarily installation dates.*
+Windows optional registry InstallDate and Guardian's First Seen are separate columns.
 
 ## Features implemented
 - Live alphabetical process list with stable, persistent Guardian program IDs (`WIN-00001`, `PI-00001`) and current PIDs.
