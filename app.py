@@ -16,6 +16,7 @@ from pathlib import Path
 import platform
 import subprocess
 import re
+import sys
 import sqlite3
 import time
 import tkinter as tk
@@ -203,7 +204,12 @@ def system_metrics() -> dict:
 class Guardian(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("BloomCore Process Guardian 0.1 — READ ONLY")
+        self.title("BloomCore Process Guardian 0.2 — READ ONLY")
+        self.configure(background="#11151f")
+        self._set_dark_style()
+        self._mini = None
+        self._last_geometry = "1120x690"
+        self._set_window_icon()
         self.geometry("1120x690")
         self.minsize(860, 480)
         self.store = Store()
@@ -232,11 +238,80 @@ class Guardian(tk.Tk):
                 pass
         self.after(SAMPLE_MS, self.sample)
 
+    def _set_window_icon(self) -> None:
+        # When packaged as an EXE the icon is embedded; use the same .ico for Tk.
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        candidate = base / "assets" / "guardian.ico"
+        if candidate.exists():
+            try:
+                self.iconbitmap(str(candidate))
+            except tk.TclError:
+                pass
+
+    def _set_dark_style(self) -> None:
+        self.style = ttk.Style(self)
+        self.style.theme_use("clam")
+        bg, panel, accent, fg, muted = "#11151f", "#1c2535", "#51d6bc", "#e4ecf7", "#9caec0"
+        self.style.configure(".", background=bg, foreground=fg, font=("Segoe UI", 10))
+        self.style.configure("TFrame", background=bg)
+        self.style.configure("TLabel", background=bg, foreground=fg)
+        self.style.configure("TButton", background=panel, foreground=fg, padding=(9, 6), relief="flat")
+        self.style.map("TButton", background=[("active", "#31445c")])
+        self.style.configure("TCheckbutton", background=bg, foreground=fg)
+        self.style.map("TCheckbutton", background=[("active", bg)], foreground=[("active", accent)])
+        self.style.configure("Treeview", background=panel, fieldbackground=panel,
+                             foreground=fg, rowheight=28, borderwidth=0)
+        self.style.map("Treeview", background=[("selected", "#17685d")],
+                       foreground=[("selected", "#ffffff")])
+        self.style.configure("Treeview.Heading", background="#243348", foreground=fg,
+                             font=("Segoe UI", 9, "bold"), relief="flat", padding=(6, 7))
+        self.style.map("Treeview.Heading", background=[("active", "#36516b")])
+        self.style.configure("Vertical.TScrollbar", background="#31445c", troughcolor=bg)
+
+    def shrink_to_button(self) -> None:
+        # Pure UI change: collector still runs on the original Tk root.
+        if self._mini is not None:
+            return
+        self._last_geometry = self.geometry()
+        self.withdraw()
+        mini = tk.Toplevel(self)
+        mini.title("Guardian mini")
+        mini.geometry("94x70+25+150")
+        mini.resizable(False, False)
+        mini.configure(bg="#11151f")
+        mini.attributes("-topmost", True)
+        self._mini = mini
+        self._set_mini_icon(mini)
+        button = tk.Button(mini, text="🌀  OPEN", command=self.restore_from_button,
+                           bg="#1c2535", fg="#51d6bc", activebackground="#31445c",
+                           activeforeground="white", relief="flat", font=("Segoe UI", 10, "bold"))
+        button.pack(expand=True, fill="both", padx=4, pady=4)
+        mini.protocol("WM_DELETE_WINDOW", self.restore_from_button)
+
+    def _set_mini_icon(self, window: tk.Toplevel) -> None:
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        candidate = base / "assets" / "guardian.ico"
+        if candidate.exists():
+            try:
+                window.iconbitmap(str(candidate))
+            except tk.TclError:
+                pass
+
+    def restore_from_button(self) -> None:
+        if self._mini is not None:
+            self._mini.destroy()
+            self._mini = None
+        self.deiconify()
+        self.geometry(self._last_geometry)
+        self.lift()
+        self.focus_force()
+
     def _build_ui(self) -> None:
         top = ttk.Frame(self, padding=10)
         top.pack(fill="x")
         ttk.Label(top, text="BLOOMCORE  /  PROCESS GUARDIAN",
                   font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Button(top, text="◉ Mini", command=self.shrink_to_button).pack(side="right", padx=8)
         ttk.Checkbutton(top, text="Notifications ON", variable=self.global_notify,
                         command=self.save_global_notification).pack(side="right")
         ttk.Checkbutton(top, text="Hide marked services", variable=self.hide_services,
