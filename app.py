@@ -67,6 +67,10 @@ class Store:
           path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Unknown',
           notify INTEGER NOT NULL DEFAULT 1, first_seen TEXT NOT NULL,
           last_seen TEXT NOT NULL)""")
+        # Additive migration; preserve existing IDs and approval settings.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(programs)")}
+        if "category" not in columns:
+            self.db.execute("ALTER TABLE programs ADD COLUMN category TEXT NOT NULL DEFAULT 'Application'")
         self.db.execute("""CREATE TABLE IF NOT EXISTS events (
           event_id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
           severity TEXT NOT NULL, label TEXT NOT NULL, details TEXT NOT NULL)""")
@@ -84,7 +88,7 @@ class Store:
 
     def program(self, entry: dict) -> dict:
         identity = stable_identity(entry["name"], entry["exe"])
-        row = self.db.execute("SELECT id,status,notify FROM programs WHERE identity=?",
+        row = self.db.execute("SELECT id,status,notify,category FROM programs WHERE identity=?",
                               (identity,)).fetchone()
         if row is None:
             next_id = self.db.execute(
@@ -94,7 +98,7 @@ class Store:
             while self.db.execute("SELECT 1 FROM programs WHERE id=?",
                                   (f"{DEVICE_PREFIX}-{next_id:05d}",)).fetchone():
                 next_id += 1
-            row = (f"{DEVICE_PREFIX}-{next_id:05d}", "Unknown", 1)
+            row = (f"{DEVICE_PREFIX}-{next_id:05d}", "Unknown", 1, "Application")
             self.db.execute("""INSERT INTO programs
                 (identity,id,name,path,status,notify,first_seen,last_seen)
                 VALUES (?,?,?,?,?,?,?,?)""",
@@ -105,10 +109,10 @@ class Store:
                             (utc_now(), identity))
         self.db.commit()
         return {"identity": identity, "id": row[0], "status": row[1],
-                "notify": bool(row[2])}
+                "notify": bool(row[2]), "category": row[3]}
 
     def change_program(self, identity: str, field: str, value: str | int) -> None:
-        if field not in ("status", "notify"):
+        if field not in ("status", "notify", "category"):
             raise ValueError("Unsupported setting")
         self.db.execute(f"UPDATE programs SET {field}=? WHERE identity=?", (value, identity))
         self.db.commit()
@@ -162,6 +166,8 @@ class Guardian(tk.Tk):
         self.cpu_high_since: float | None = None
         self.global_notify = tk.BooleanVar(
             value=self.store.get_setting("global_notify", "1") == "1")
+        self.hide_services = tk.BooleanVar(
+            value=self.store.get_setting("hide_services", "0") == "1")
         self.stats = tk.StringVar(value="Starting collectors…")
         self.notice = tk.StringVar(value="Read-only. No processes will be changed.")
         self._build_ui()
@@ -181,16 +187,18 @@ class Guardian(tk.Tk):
                   font=("Segoe UI", 15, "bold")).pack(side="left")
         ttk.Checkbutton(top, text="Notifications ON", variable=self.global_notify,
                         command=self.save_global_notification).pack(side="right")
+        ttk.Checkbutton(top, text="Hide marked services", variable=self.hide_services,
+                        command=self.save_hide_services).pack(side="right", padx=16)
         ttk.Label(self, textvariable=self.stats, padding=(12, 5)).pack(fill="x")
         ttk.Label(self, textvariable=self.notice, padding=(12, 4)).pack(fill="x")
-        columns = ("id", "name", "pid", "status", "notify", "cpu", "ram",
+        columns = ("id", "name", "pid", "status", "category", "notify", "cpu", "ram",
                    "runtime", "parent", "path")
         frame = ttk.Frame(self, padding=(10, 4))
         frame.pack(expand=True, fill="both")
         self.table = ttk.Treeview(frame, columns=columns, show="headings",
                                   selectmode="browse")
         widths = {"id": 100, "name": 170, "pid": 70, "status": 90,
-                  "notify": 70, "cpu": 70, "ram": 90, "runtime": 100,
+                  "category": 125, "notify": 70, "cpu": 70, "ram": 90, "runtime": 100,
                   "parent": 80, "path": 320}
         for name in columns:
             self.table.heading(name, text=name.upper())
@@ -204,6 +212,10 @@ class Guardian(tk.Tk):
         ttk.Button(buttons, text="Mark Safe", command=lambda: self.set_status("Safe")).pack(side="left", padx=3)
         ttk.Button(buttons, text="Review", command=lambda: self.set_status("Review")).pack(side="left", padx=3)
         ttk.Button(buttons, text="Unknown", command=lambda: self.set_status("Unknown")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Mark Windows Service" if os.name == "nt" else "Mark Pi Service",
+                   command=self.mark_service).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Mark Application",
+                   command=self.mark_application).pack(side="left", padx=3)
         ttk.Button(buttons, text="Toggle selected notifications", command=self.toggle_notify).pack(side="left", padx=3)
         ttk.Button(buttons, text="View events", command=self.view_events).pack(side="right", padx=3)
         ttk.Label(self, text="Select a row to change its local classification. No process is ever terminated.",
@@ -211,6 +223,24 @@ class Guardian(tk.Tk):
 
     def save_global_notification(self) -> None:
         self.store.set_setting("global_notify", "1" if self.global_notify.get() else "0")
+
+    def save_hide_services(self) -> None:
+        self.store.set_setting("hide_services", "1" if self.hide_services.get() else "0")
+        self.redraw_table()
+
+    def mark_service(self) -> None:
+        # Classification only: never modifies Windows Services or systemd.
+        self.set_category("Windows Service" if os.name == "nt" else "Pi Service")
+
+    def mark_application(self) -> None:
+        self.set_category("Application")
+
+    def set_category(self, category: str) -> None:
+        entry = self.selected()
+        if entry:
+            self.store.change_program(entry["identity"], "category", category)
+            entry["category"] = category
+            self.redraw_table()
 
     def selected(self) -> dict | None:
         choice = self.table.selection()
@@ -303,20 +333,26 @@ class Guardian(tk.Tk):
         else:
             self.cpu_high_since = None
 
+        self.current = new_current
+        self.redraw_table()
+
+    def redraw_table(self) -> None:
+        # Hide only user-marked rows; monitoring and history continue unchanged.
         selection = self.table.selection()
         selected_id = selection[0] if selection else None
-        # Rebuild in alphabetical order, retaining selection, not sorting by resource usage.
         self.table.delete(*self.table.get_children())
-        for entry in sorted(new_current.values(), key=lambda x: (x["name"].casefold(), x["id"], x["pid"])):
+        for entry in sorted(self.current.values(),
+                            key=lambda x: (x["name"].casefold(), x["id"], x["pid"])):
+            if self.hide_services.get() and entry["category"] in ("Windows Service", "Pi Service"):
+                continue
             elapsed = max(0, time.time() - entry["created"])
             values = (entry["id"], entry["name"], entry["pid"], entry["status"],
-                      "ON" if entry["notify"] else "OFF",
+                      entry["category"], "ON" if entry["notify"] else "OFF",
                       f"{entry['cpu']:.1f}%", f"{entry['memory']/1048576:.1f} MB",
                       f"{int(elapsed//3600)}h {int(elapsed%3600//60)}m",
                       entry["ppid"], entry["exe"] or "N/A")
             self.table.insert("", "end", iid=entry["rowid"], values=values)
-        self.current = new_current
-        if selected_id in new_current:
+        if selected_id in self.current and self.table.exists(selected_id):
             self.table.selection_set(selected_id)
 
     def view_events(self) -> None:
